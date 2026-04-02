@@ -1,3 +1,7 @@
+# Motivation
+
+In mainland China, running the SWE-bench family locally can be challenging because of uncontrollable network constraints, especially inside Docker containers. To avoid these issues, we use Modal to provide a more stable execution environment.
+
 # SWE-bench Pro Modal Scaffold
 
 This repo is a companion scaffold for running SWE-bench Pro on top of an
