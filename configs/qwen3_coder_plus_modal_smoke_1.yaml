@@ -1,0 +1,25 @@
+name: qwen3_coder_plus_modal_smoke_1
+output_dir: trajectories/swebench_pro_qwen3_coder_plus_modal_smoke_1/{run_id}
+num_samples: 1
+start_sample: 0
+instances_path: data/swebench_pro_modal_smoke_1.yaml
+instances_slice: "0:1"
+num_workers: 1
+prefix: qwen3_coder_plus_modal_smoke
+auto_merge_predictions: true
+auto_convert_predictions: true
+evaluation_results_glob: ""
+sweagent_command: |
+  {swe_agent_root}/.venv/bin/python -m sweagent run-batch \
+    --config config/bash_only.yaml \
+    --config {scaffold_root}/configs/qwen3_coder_plus_dashscope.yaml \
+    --instances.type file \
+    --instances.path {instances_path} \
+    --instances.slice {instances_slice} \
+    --instances.deployment.type=modal \
+    --instances.deployment.image=python:3.11 \
+    --instances.deployment.install_pipx=False \
+    --instances.deployment.startup_timeout=600 \
+    --num_workers {num_workers} \
+    --output_dir {sample_output_dir}
+swebench_command: ""

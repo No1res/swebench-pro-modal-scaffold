@@ -1,0 +1,13 @@
+trajectories/
+data/*.yaml
+data/*.yml
+data/*.json
+data/*.csv
+data/*.pred
+data/*.log
+data/*.pid
+*.log
+*.pid
+*.pred
+__pycache__/
+*.pyc

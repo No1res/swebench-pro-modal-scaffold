@@ -1,0 +1,21 @@
+# Overlay on top of SWE-agent's config/bash_only.yaml for DashScope's
+# OpenAI-compatible qwen3-coder-plus endpoint.
+agent:
+  model:
+    name: openai/qwen3-coder-plus
+    api_base: https://dashscope.aliyuncs.com/compatible-mode/v1
+    api_key: $DASHSCOPE_API_KEY
+    completion_kwargs:
+      timeout: 120
+      max_tokens: 4096
+    per_instance_cost_limit: 0
+    total_cost_limit: 0
+    per_instance_call_limit: 250
+    max_input_tokens: 123904
+    max_output_tokens: 4096
+    temperature: 0.0
+    top_p: 1.0
+  history_processors: []
+  tools:
+    parse_function:
+      type: single_bash_code_block

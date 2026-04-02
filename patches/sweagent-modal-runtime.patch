@@ -1,0 +1,938 @@
+diff --git a/sweagent/__init__.py b/sweagent/__init__.py
+index 5ca2f166..dece03e3 100644
+--- a/sweagent/__init__.py
++++ b/sweagent/__init__.py
+@@ -11,6 +11,11 @@ from git import Repo
+ from packaging import version
+ 
+ from sweagent.utils.log import get_logger
++from sweagent.utils.swerex_compat import (
++    patch_swerex_docker_build_logging,
++    patch_swerex_modal_compatibility,
++    patch_swerex_remote_runtime_proxy,
++)
+ 
+ __version__ = "1.1.0"
+ PYTHON_MINIMUM_VERSION = (3, 11)
+@@ -102,6 +107,9 @@ def impose_rex_lower_bound() -> None:
+ 
+ 
+ impose_rex_lower_bound()
++patch_swerex_docker_build_logging()
++patch_swerex_modal_compatibility()
++patch_swerex_remote_runtime_proxy()
+ get_logger("swe-agent", emoji="👋").info(get_agent_version_info())
+ 
+ 
+diff --git a/sweagent/environment/swe_env.py b/sweagent/environment/swe_env.py
+index cbe01952..c96b5fad 100644
+--- a/sweagent/environment/swe_env.py
++++ b/sweagent/environment/swe_env.py
+@@ -77,6 +77,7 @@ class SWEEnv:
+         self.logger = get_logger("swea-env", emoji="🪴")
+         self.name = name
+         self.clean_multi_line_functions = lambda x: x
++        self._async_runner: asyncio.Runner | None = None
+         self._chook = CombinedEnvHooks()
+         for hook in hooks or []:
+             self.add_hook(hook)
+@@ -161,15 +162,31 @@ class SWEEnv:
+                 input=" && ".join(startup_commands),
+                 check="raise",
+                 error_msg="Failed to clean repository",
+-                # Sometimes this is slow because it rebuilds some index
+-                timeout=120,
++                # Large repositories can take longer to fetch/reset.
++                timeout=300,
+             )
+ 
+     def close(self) -> None:
+         """Shutdown SWE-ReX deployment etc."""
+         self.logger.info("Beginning environment shutdown...")
+-        asyncio.run(self.deployment.stop())
+-        self._chook.on_close()
++        try:
++            self._run_async(self.deployment.stop())
++        finally:
++            self._close_async_runner()
++            self._chook.on_close()
++
++    def _ensure_async_runner(self) -> asyncio.Runner:
++        if self._async_runner is None:
++            self._async_runner = asyncio.Runner()
++        return self._async_runner
++
++    def _run_async(self, awaitable):
++        return self._ensure_async_runner().run(awaitable)
++
++    def _close_async_runner(self) -> None:
++        if self._async_runner is not None:
++            self._async_runner.close()
++            self._async_runner = None
+ 
+     # MARK: Helper functions #
+ 
+@@ -180,8 +197,8 @@ class SWEEnv:
+         If cached_image is provided, it will use that image name instead of the default.
+         """
+         self._chook.on_start_deployment()
+-        asyncio.run(self.deployment.start())
+-        asyncio.run(
++        self._run_async(self.deployment.start())
++        self._run_async(
+             self.deployment.runtime.create_session(
+                 CreateBashSessionRequest(startup_source=["/root/.bashrc"], startup_timeout=10)
+             )
+@@ -191,7 +208,7 @@ class SWEEnv:
+ 
+     def interrupt_session(self):
+         self.logger.info("Interrupting session")
+-        asyncio.run(self.deployment.runtime.run_in_session(BashInterruptAction()))
++        self._run_async(self.deployment.runtime.run_in_session(BashInterruptAction()))
+ 
+     # todo: return exit code?
+     def communicate(
+@@ -217,7 +234,7 @@ class SWEEnv:
+         """
+         self.logger.log(logging.TRACE, "Input:\n%s", input)  # type: ignore
+         rex_check = "silent" if check else "ignore"
+-        r = asyncio.run(
++        r = self._run_async(
+             self.deployment.runtime.run_in_session(BashAction(command=input, timeout=timeout, check=rex_check))
+         )
+         output = r.output
+@@ -244,14 +261,14 @@ class SWEEnv:
+         Returns:
+             file_contents: Contents of file as string
+         """
+-        r = asyncio.run(
++        r = self._run_async(
+             self.deployment.runtime.read_file(ReadFileRequest(path=str(path), encoding=encoding, errors=errors))
+         )
+         return r.content
+ 
+     def write_file(self, path: str | PurePath, content: str) -> None:
+         """Write content to file in container"""
+-        asyncio.run(self.deployment.runtime.write_file(WriteFileRequest(path=str(path), content=content)))
++        self._run_async(self.deployment.runtime.write_file(WriteFileRequest(path=str(path), content=content)))
+ 
+     def set_env_variables(self, env_variables: dict[str, str]) -> None:
+         """Set environment variables in the environment."""
+@@ -271,6 +288,6 @@ class SWEEnv:
+         cwd: str | None = None,
+     ) -> None:
+         """Execute a command in the environment independent of the session (i.e., as a subprocess)"""
+-        asyncio.run(
++        self._run_async(
+             self.deployment.runtime.execute(RexCommand(command=command, shell=shell, check=check, env=env, cwd=cwd))
+         )
+diff --git a/sweagent/utils/swerex_compat.py b/sweagent/utils/swerex_compat.py
+new file mode 100644
+index 00000000..94b45980
+--- /dev/null
++++ b/sweagent/utils/swerex_compat.py
+@@ -0,0 +1,681 @@
++from __future__ import annotations
++
++import asyncio
++import importlib.metadata
++import random
++import shlex
++import shutil
++import subprocess
++import tempfile
++import time
++import traceback
++import uuid
++from os import environ
++from pathlib import Path
++from typing import Any
++from urllib.parse import SplitResult, urlsplit, urlunsplit
++
++from pydantic import BaseModel
++
++from sweagent.utils.log import get_logger
++
++_logger = get_logger("swea-swerex", emoji="🦖")
++_PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
++_INDEX_ENV_VARS = ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "UV_INDEX_URL")
++_STANDALONE_BUILDER_IMAGE = "python:3.11.9-slim-bullseye"
++_OPENSSL_RUNTIME_DIR = "/usr/lib/x86_64-linux-gnu"
++
++
++def _compute_modal_sandbox_create_timeout(startup_timeout: float) -> float:
++    """Reserve a small tail of the startup budget for runtime health checks.
++
++    The sandbox creation path can legitimately take multiple minutes when Modal
++    has to pull a large registry image or cold-start the worker. We therefore
++    use most of the configured startup budget for sandbox creation instead of
++    hard-capping at 180s, while still keeping some budget for `_wait_until_alive`.
++    """
++    startup_budget = max(0.1, float(startup_timeout))
++    return max(0.1, min(startup_budget, max(180.0, startup_budget - 60.0)))
++
++def _format_subprocess_output(label: str, content: bytes | str | None) -> str:
++    if not content:
++        return ""
++    if isinstance(content, bytes):
++        text = content.decode(errors="replace").strip()
++    else:
++        text = content.strip()
++    if not text:
++        return ""
++    return f"\n\n[{label}]\n{text}"
++
++
++def _rerun_build_for_diagnostics(build_cmd: list[str], dockerfile: str) -> str:
++    """Rerun docker build without `-q` so the failing step prints its real logs."""
++    verbose_cmd = [arg for arg in build_cmd if arg != "-q"]
++    if "--progress" not in verbose_cmd:
++        verbose_cmd[2:2] = ["--progress", "plain"]
++    debug_env = dict(environ)
++    debug_env.setdefault("BUILDKIT_PROGRESS", "plain")
++    result = subprocess.run(
++        verbose_cmd,
++        input=dockerfile.encode(),
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        check=False,
++        env=debug_env,
++    )
++    details = f"\n\n[debug docker command]\n{shlex.join(verbose_cmd)}"
++    details += _format_subprocess_output("debug docker stdout", result.stdout)
++    details += _format_subprocess_output("debug docker stderr", result.stderr)
++    return details
++
++
++def _inject_build_env(dockerfile: str) -> str:
++    """Override broken base-image pip config and allow proxy/index forwarding during build."""
++    try:
++        swe_rex_requirement = f"swe-rex=={importlib.metadata.version('swe-rex')}"
++    except importlib.metadata.PackageNotFoundError:
++        swe_rex_requirement = "swe-rex"
++    dockerfile = dockerfile.replace(
++        "FROM  python:3.11.9-slim-bookworm AS builder\n",
++        f"FROM {_STANDALONE_BUILDER_IMAGE} AS builder\n",
++        1,
++    )
++    dockerfile = dockerfile.replace(
++        "FROM python:3.11.9-slim-bookworm AS builder\n",
++        f"FROM {_STANDALONE_BUILDER_IMAGE} AS builder\n",
++        1,
++    )
++    dockerfile = dockerfile.replace(
++        "RUN apt-get update && apt-get install -y \\\n    libc6 \\\n    && rm -rf /var/lib/apt/lists/*\n",
++        "RUN apt-get update && apt-get install -y \\\n    libc6 \\\n    ca-certificates \\\n    && rm -rf /var/lib/apt/lists/*\n",
++        1,
++    )
++    dockerfile = dockerfile.replace(
++        "COPY --from=builder /root/python3.11 /root/python3.11\n",
++        (
++            "COPY --from=builder /root/python3.11 /root/python3.11\n"
++            f"COPY --from=builder {_OPENSSL_RUNTIME_DIR}/libssl.so.1.1 /root/python3.11/lib/\n"
++            f"COPY --from=builder {_OPENSSL_RUNTIME_DIR}/libcrypto.so.1.1 /root/python3.11/lib/\n"
++            "COPY --from=builder /etc/ssl/certs /etc/ssl/certs\n"
++        ),
++        1,
++    )
++    arg_block = (
++        "ARG BASE_IMAGE\n"
++        "ARG HTTP_PROXY\n"
++        "ARG HTTPS_PROXY\n"
++        "ARG NO_PROXY\n"
++        "ARG http_proxy\n"
++        "ARG https_proxy\n"
++        "ARG no_proxy\n"
++        "ARG PIP_INDEX_URL\n"
++        "ARG PIP_EXTRA_INDEX_URL\n"
++        "ARG UV_INDEX_URL\n\n"
++    )
++    if dockerfile.startswith("ARG BASE_IMAGE\n\n"):
++        dockerfile = dockerfile.replace("ARG BASE_IMAGE\n\n", arg_block, 1)
++    pip_install_line = "RUN /root/python3.11/bin/pip3 install --no-cache-dir swe-rex"
++    patched_pip_install_line = (
++        'RUN PIP_CONFIG_FILE=/dev/null '
++        'PIP_DISABLE_PIP_VERSION_CHECK=1 '
++        'PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}" '
++        'PIP_EXTRA_INDEX_URL="${PIP_EXTRA_INDEX_URL:-}" '
++        'UV_INDEX_URL="${UV_INDEX_URL:-}" '
++        'HTTP_PROXY="${HTTP_PROXY:-}" '
++        'HTTPS_PROXY="${HTTPS_PROXY:-}" '
++        'NO_PROXY="${NO_PROXY:-}" '
++        'http_proxy="${http_proxy:-}" '
++        'https_proxy="${https_proxy:-}" '
++        'no_proxy="${no_proxy:-}" '
++        f'/root/python3.11/bin/pip3 install --no-cache-dir {swe_rex_requirement}'
++    )
++    if pip_install_line in dockerfile:
++        dockerfile = dockerfile.replace(pip_install_line, patched_pip_install_line, 1)
++    return dockerfile
++
++
++def _rewrite_localhost_url_for_container(value: str) -> tuple[str, bool]:
++    try:
++        parts = urlsplit(value)
++    except Exception:
++        return value, False
++    if not parts.scheme or not parts.netloc or parts.hostname not in {"127.0.0.1", "localhost"}:
++        return value, False
++    hostname = "host.docker.internal"
++    netloc = parts.netloc
++    if parts.username:
++        auth = parts.username
++        if parts.password:
++            auth += f":{parts.password}"
++        host_port = hostname
++        if parts.port is not None:
++            host_port += f":{parts.port}"
++        netloc = f"{auth}@{host_port}"
++    else:
++        netloc = hostname
++        if parts.port is not None:
++            netloc += f":{parts.port}"
++    rewritten = urlunsplit(SplitResult(parts.scheme, netloc, parts.path, parts.query, parts.fragment))
++    return rewritten, True
++
++
++def _build_args_from_env() -> list[str]:
++    args: list[str] = []
++    needs_host_gateway = False
++    for name in (*_PROXY_ENV_VARS, *_INDEX_ENV_VARS):
++        value = environ.get(name)
++        if value:
++            if name != "NO_PROXY" and name != "no_proxy":
++                value, rewritten = _rewrite_localhost_url_for_container(value)
++                needs_host_gateway = needs_host_gateway or rewritten or "host.docker.internal" in value
++            args.extend(["--build-arg", f"{name}={value}"])
++    if needs_host_gateway:
++        args[0:0] = ["--add-host", "host.docker.internal:host-gateway"]
++    return args
++
++
++def patch_swerex_docker_build_logging() -> None:
++    """Patch SWE-ReX Docker helpers for better standalone/runtime compatibility."""
++    try:
++        from swerex.deployment.docker import DockerDeployment
++        from swerex import PACKAGE_NAME, REMOTE_EXECUTABLE_NAME, __version__ as rex_version
++    except Exception:
++        return
++
++    if getattr(DockerDeployment, "_sweagent_build_image_patched", False):
++        return
++
++    def _build_image_with_stderr(self: Any) -> str:
++        runtime = self._config.container_runtime
++        self.logger.info(
++            f"Building image {self._config.image} to install a standalone python to {self._config.python_standalone_dir}. "
++            "This might take a while (but you only have to do it once). "
++            "To skip this step, set `python_standalone_dir` to None."
++        )
++        dockerfile = _inject_build_env(self.glibc_dockerfile)
++        platform_arg = []
++        if self._config.platform:
++            platform_arg = ["--platform", self._config.platform]
++        build_cmd = [
++            runtime,
++            "build",
++            "-q",
++            *platform_arg,
++            *_build_args_from_env(),
++            "--build-arg",
++            f"BASE_IMAGE={self._config.image}",
++            "-",
++        ]
++        self.logger.debug("Docker build command: %s", shlex.join(build_cmd))
++        try:
++            image_id = (
++                subprocess.check_output(
++                    build_cmd,
++                    input=dockerfile.encode(),
++                    stderr=subprocess.PIPE,
++                )
++                .decode()
++                .strip()
++            )
++        except subprocess.CalledProcessError as e:
++            stderr = (e.stderr or b"").decode(errors="replace").strip()
++            stdout = (e.output or b"").decode(errors="replace").strip()
++            msg = (
++                "Docker build failed while preparing a standalone Python runtime for "
++                f"base image {self._config.image!r}.\n"
++                "This extra build is triggered because `python_standalone_dir` is enabled."
++            )
++            if stderr:
++                msg += f"\n\n[docker stderr]\n{stderr}"
++            if stdout:
++                msg += f"\n\n[docker stdout]\n{stdout}"
++            try:
++                msg += _rerun_build_for_diagnostics(build_cmd, dockerfile)
++            except Exception as debug_error:
++                msg += f"\n\n[debug rerun failed]\n{debug_error}"
++            msg += (
++                "\n\nIf you want to bypass this wrapper build, set "
++                '`env.deployment.python_standalone_dir: ""` '
++                "(empty string) in your config."
++            )
++            raise RuntimeError(msg) from e
++
++        def is_valid_image_id(candidate: str) -> bool:
++            return candidate.startswith("sha256:") or (candidate.isalnum() and len(candidate) == 64)
++
++        if not is_valid_image_id(image_id):
++            msg = f"Failed to build image. Image ID is not a SHA256: {image_id}"
++            raise RuntimeError(msg)
++        return image_id
++
++    DockerDeployment._build_image = _build_image_with_stderr
++    original_get_swerex_start_cmd = DockerDeployment._get_swerex_start_cmd
++
++    def _get_swerex_start_cmd_with_direct_pip(self: Any, token: str) -> list[str]:
++        """Avoid pipx/venv bootstrap failures in prebuilt images missing ensurepip or venv support."""
++        if self._config.python_standalone_dir:
++            return original_get_swerex_start_cmd(self, token)
++
++        rex_args = f"--auth-token {token}"
++        pip_install = (
++            "PIP_CONFIG_FILE=/dev/null "
++            "PIP_DISABLE_PIP_VERSION_CHECK=1 "
++            "PIP_BREAK_SYSTEM_PACKAGES=1 "
++            f"python3 -m pip install --no-cache-dir {PACKAGE_NAME}=={rex_version}"
++        )
++        cmd = f"{REMOTE_EXECUTABLE_NAME} {rex_args} || ({pip_install} && {REMOTE_EXECUTABLE_NAME} {rex_args})"
++        return ["/bin/sh", "-c", cmd]
++
++    DockerDeployment._get_swerex_start_cmd = _get_swerex_start_cmd_with_direct_pip
++    DockerDeployment._sweagent_build_image_patched = True
++    _logger.debug("Applied SWE-ReX docker compatibility patches.")
++
++
++def patch_swerex_modal_compatibility() -> None:
++    """Patch SWE-ReX Modal helpers for registry images with incompatible ENTRYPOINTs."""
++    try:
++        import modal
++        from swerex.deployment.modal import ModalDeployment, _ImageBuilder
++        from swerex import PACKAGE_NAME, REMOTE_EXECUTABLE_NAME, __version__ as rex_version
++    except Exception:
++        return
++
++    if getattr(ModalDeployment, "_sweagent_modal_patched", False):
++        return
++
++    original_auto = _ImageBuilder.auto
++    repo_root = Path.cwd()
++    modal_build_root = repo_root / "data" / "modal_build_contexts"
++    modal_build_root.mkdir(parents=True, exist_ok=True)
++
++    def _build_registry_image_with_standalone_rex(self: Any, image_spec: str) -> Any:
++        """Layer a Python 3.11 SWE-ReX runtime on top of registry images.
++
++        Modal's default bootstrap assumes the imported image already has a
++        compatible Python and can install/run `swe-rex`. Many SWE-bench Pro
++        images do not satisfy that assumption. Building a thin wrapper image
++        with a self-contained venv avoids depending on the benchmark image's
++        system Python.
++        """
++        build_id = uuid.uuid5(uuid.NAMESPACE_URL, image_spec).hex[:12]
++        build_dir = modal_build_root / build_id
++        build_dir.mkdir(parents=True, exist_ok=True)
++        dockerfile_path = build_dir / "Dockerfile"
++        dockerfile_path.write_text(
++            "\n".join(
++                [
++                    f"FROM {_STANDALONE_BUILDER_IMAGE} AS rex_builder",
++                    "RUN python3 -m venv --copies /opt/swe-rex",
++                    "RUN cp -a /usr/local/lib/python3.11/. /opt/swe-rex/lib/python3.11/",
++                    "RUN cp /usr/local/lib/libpython3.11.so.1.0 /opt/swe-rex/lib/",
++                    f"RUN cp {_OPENSSL_RUNTIME_DIR}/libssl.so.1.1 /opt/swe-rex/lib/",
++                    f"RUN cp {_OPENSSL_RUNTIME_DIR}/libcrypto.so.1.1 /opt/swe-rex/lib/",
++                    "RUN mkdir -p /opt/swe-rex/etc/ssl && cp -a /etc/ssl/certs /opt/swe-rex/etc/ssl/",
++                    (
++                        "RUN /opt/swe-rex/bin/pip install --no-cache-dir "
++                        "--upgrade pip setuptools wheel"
++                    ),
++                    (
++                        "RUN /opt/swe-rex/bin/pip install --no-cache-dir "
++                        f"{PACKAGE_NAME}=={rex_version}"
++                    ),
++                    f"FROM {image_spec}",
++                    "COPY --from=rex_builder /opt/swe-rex /opt/swe-rex",
++                    "ENTRYPOINT []",
++                    "",
++                ]
++            ),
++            encoding="utf-8",
++        )
++        self.logger.info(
++            "Building Modal wrapper image with standalone SWE-ReX runtime for registry image %s",
++            image_spec,
++        )
++        return modal.Image.from_dockerfile(str(dockerfile_path), context_dir=str(build_dir))
++
++    def _auto_with_entrypoint_reset(self: Any, image_spec: Any) -> Any:
++        if isinstance(image_spec, str) and "amazonaws.com" not in image_spec and not Path(image_spec).is_file():
++            image = _build_registry_image_with_standalone_rex(self, image_spec)
++        else:
++            image = original_auto(self, image_spec)
++        try:
++            image = image.entrypoint([])
++            self.logger.debug("Cleared image ENTRYPOINT for Modal image %r", image_spec)
++        except Exception as e:
++            self.logger.debug("Could not clear image ENTRYPOINT for Modal image %r: %s", image_spec, e)
++        return image
++
++    def _start_swerex_cmd_with_direct_pip(self: Any, token: str) -> str:
++        """Avoid pipx bootstrapping and install the current SWE-ReX version directly if needed."""
++        rex_args = f"--port {self._port} --auth-token {token}"
++        standalone_env = (
++            "PYTHONHOME=/opt/swe-rex "
++            "LD_LIBRARY_PATH=/opt/swe-rex/lib "
++            "SSL_CERT_DIR=/opt/swe-rex/etc/ssl/certs "
++            "SSL_CERT_FILE=/opt/swe-rex/etc/ssl/certs/ca-certificates.crt"
++        )
++        standalone_exec = f"{standalone_env} /opt/swe-rex/bin/{REMOTE_EXECUTABLE_NAME}"
++        standalone_install = (
++            f"{standalone_env} "
++            "PIP_CONFIG_FILE=/dev/null "
++            "PIP_DISABLE_PIP_VERSION_CHECK=1 "
++            "PIP_BREAK_SYSTEM_PACKAGES=1 "
++            f"/opt/swe-rex/bin/python -m pip install --no-cache-dir {PACKAGE_NAME}=={rex_version}"
++        )
++        pip_install = (
++            "PIP_CONFIG_FILE=/dev/null "
++            "PIP_DISABLE_PIP_VERSION_CHECK=1 "
++            "PIP_BREAK_SYSTEM_PACKAGES=1 "
++            f"python3 -m pip install --no-cache-dir {PACKAGE_NAME}=={rex_version}"
++        )
++        return (
++            f"{standalone_exec} {rex_args} "
++            f"|| ({standalone_install} && {standalone_exec} {rex_args}) "
++            f"|| ({pip_install} && {REMOTE_EXECUTABLE_NAME} {rex_args})"
++        )
++
++    async def _clear_modal_runtime_state(self: Any) -> None:
++        if self._runtime is not None:
++            try:
++                await self._runtime.close()
++            except Exception as e:
++                self.logger.warning("Ignoring Modal runtime close failure during cleanup: %s", e)
++            finally:
++                self._runtime = None
++        if self._sandbox is not None:
++            try:
++                await self._sandbox.terminate.aio()
++            except Exception as e:
++                self.logger.warning("Ignoring Modal sandbox terminate failure during cleanup: %s", e)
++            finally:
++                self._sandbox = None
++        self._app = None
++
++    async def _start_modal_deployment(self: Any) -> None:
++        """Start Modal sandbox/runtime with explicit sandbox creation deadlines."""
++        import modal
++        from swerex.runtime.remote import RemoteRuntime
++
++        if self._runtime is not None and self._sandbox is not None:
++            self.logger.warning("Deployment is already started. Ignoring duplicate start() call.")
++            return
++
++        if self._app is None:
++            self._app = modal.App.lookup("swe-rex", create_if_missing=True)
++
++        self.logger.info("Starting modal sandbox")
++        self._hooks.on_custom_step("Starting modal sandbox")
++        token = self._get_token()
++        startup_budget = max(0.1, float(self._startup_timeout))
++        sandbox_create_timeout = _compute_modal_sandbox_create_timeout(startup_budget)
++        runtime_reserve = max(0.0, startup_budget - sandbox_create_timeout)
++        self.logger.info(
++            "Modal startup budget: total=%.1fs sandbox_create_timeout=%.1fs runtime_reserve=%.1fs",
++            startup_budget,
++            sandbox_create_timeout,
++            runtime_reserve,
++        )
++        t0 = time.time()
++
++        try:
++            try:
++                sandbox = await asyncio.wait_for(
++                    modal.Sandbox.create.aio(
++                        "/usr/bin/env",
++                        "bash",
++                        "-c",
++                        self._start_swerex_cmd(token),
++                        image=self._image,
++                        timeout=int(self._deployment_timeout),
++                        unencrypted_ports=[self._port],
++                        app=self._app,
++                        **self._modal_kwargs,
++                    ),
++                    timeout=sandbox_create_timeout,
++                )
++            except asyncio.TimeoutError as e:
++                msg = f"Modal sandbox creation timeout/failure after {sandbox_create_timeout:.1f}s"
++                self.logger.error("%s: timed out while creating sandbox", msg)
++                raise RuntimeError(msg) from e
++            except Exception as e:
++                msg = f"Modal sandbox creation timeout/failure after {sandbox_create_timeout:.1f}s"
++                self.logger.error("%s: %s", msg, e)
++                raise RuntimeError(msg) from e
++
++            self._sandbox = sandbox
++
++            try:
++                tunnels = await asyncio.wait_for(self._sandbox.tunnels.aio(), timeout=sandbox_create_timeout)
++                tunnel = tunnels[self._port]
++            except asyncio.TimeoutError as e:
++                msg = f"Modal sandbox creation timeout/failure after {sandbox_create_timeout:.1f}s"
++                self.logger.error("%s: timed out while opening sandbox tunnels", msg)
++                raise RuntimeError(msg) from e
++            except Exception as e:
++                msg = f"Modal sandbox creation timeout/failure after {sandbox_create_timeout:.1f}s"
++                self.logger.error("%s: %s", msg, e)
++                raise RuntimeError(msg) from e
++
++            elapsed_sandbox_creation = time.time() - t0
++            self.logger.info("Sandbox (%s) created in %.2fs", self._sandbox.object_id, elapsed_sandbox_creation)
++            self.logger.info("Check sandbox logs at %s", await self.get_modal_log_url())
++            self.logger.info("Sandbox created with id %s", self._sandbox.object_id)
++            await asyncio.sleep(1)
++            self.logger.info("Starting runtime at %s", tunnel.url)
++            self._hooks.on_custom_step("Starting runtime")
++            self._runtime = RemoteRuntime(
++                host=tunnel.url,
++                timeout=self._runtime_timeout,
++                auth_token=token,
++                logger=self.logger,
++            )
++            runtime_alive_timeout = max(0.0, startup_budget - elapsed_sandbox_creation)
++            t1 = time.time()
++            try:
++                await self._wait_until_alive(timeout=runtime_alive_timeout)
++            except Exception as e:
++                msg = f"Modal runtime startup timeout/failure after {runtime_alive_timeout:.1f}s"
++                self.logger.error("%s: %s", msg, e)
++                raise RuntimeError(msg) from e
++            self.logger.info("Runtime started in %.2fs", time.time() - t1)
++        except Exception:
++            await _clear_modal_runtime_state(self)
++            raise
++
++    async def _stop_modal_deployment(self: Any) -> None:
++        """Close the runtime and terminate the backing sandbox if it is still running."""
++        if self._runtime is not None:
++            try:
++                await self._runtime.close()
++            except Exception as e:
++                self.logger.warning("Ignoring Modal runtime close failure during shutdown: %s", e)
++            finally:
++                self._runtime = None
++        if self._sandbox is not None:
++            try:
++                exit_code = await self._sandbox.poll.aio()
++            except Exception as e:
++                self.logger.warning("Ignoring Modal sandbox poll failure during shutdown: %s", e)
++                exit_code = None
++            if exit_code is None:
++                await self._sandbox.terminate.aio()
++        self._sandbox = None
++        self._app = None
++
++    _ImageBuilder.auto = _auto_with_entrypoint_reset
++    ModalDeployment.start = _start_modal_deployment
++    ModalDeployment._start_swerex_cmd = _start_swerex_cmd_with_direct_pip
++    ModalDeployment.stop = _stop_modal_deployment
++    ModalDeployment._sweagent_modal_patched = True
++    _logger.debug("Applied SWE-ReX modal compatibility patches.")
++
++
++def patch_swerex_remote_runtime_proxy() -> None:
++    """Patch SWE-ReX remote runtime to honor proxy env vars for modal.host traffic."""
++    try:
++        import aiohttp
++        from swerex.exceptions import SwerexException
++        from swerex.runtime.abstract import (
++            CloseResponse,
++            CreateSessionResponse,
++            IsAliveResponse,
++            Observation,
++            ReadFileResponse,
++            UploadResponse,
++            WriteFileResponse,
++            _ExceptionTransfer,
++        )
++        from swerex.runtime.remote import RemoteRuntime
++    except Exception:
++        return
++
++    if getattr(RemoteRuntime, "_sweagent_proxy_patched", False):
++        return
++
++    original_init = RemoteRuntime.__init__
++
++    def __init__(self: Any, *args: Any, **kwargs: Any):
++        original_init(self, *args, **kwargs)
++
++    def _new_client_session() -> aiohttp.ClientSession:
++        connector = aiohttp.TCPConnector(force_close=True, enable_cleanup_closed=True, ttl_dns_cache=300)
++        return aiohttp.ClientSession(connector=connector, trust_env=True)
++
++    def _request_timeout(endpoint: str) -> aiohttp.ClientTimeout:
++        total = 120.0 if endpoint == "close" else 600.0
++        connect = 120.0
++        return aiohttp.ClientTimeout(total=total, connect=connect, sock_connect=connect)
++
++    async def _handle_response_errors(self: Any, response: aiohttp.ClientResponse) -> None:
++        if response.status == 511:
++            data = await response.json()
++            self.logger.error(
++                "Received remote runtime exception (HTTP 511) from %s: %s",
++                response.url,
++                data.get("detail") or data.get("swerexception"),
++            )
++            exc_transfer = _ExceptionTransfer(**data["swerexception"])
++            self._handle_transfer_exception(exc_transfer)
++        if response.status >= 400:
++            data = await response.json()
++            self.logger.critical("Received error response: %s", data)
++            response.raise_for_status()
++
++    async def is_alive(self: Any, *, timeout: float | None = None) -> IsAliveResponse:
++        try:
++            timeout_value = self._get_timeout(timeout)
++            async with _new_client_session() as session:
++                async with session.get(
++                    f"{self._api_url}/is_alive",
++                    headers=self._headers,
++                    timeout=aiohttp.ClientTimeout(total=timeout_value),
++                ) as response:
++                    if response.status == 200:
++                        data = await response.json()
++                        return IsAliveResponse(**data)
++                    elif response.status == 511:
++                        data = await response.json()
++                        exc_transfer = _ExceptionTransfer(**data["swerexception"])
++                        self._handle_transfer_exception(exc_transfer)
++                    data = await response.json()
++                    msg = f"Status code {response.status} from {self._api_url}/is_alive. Message: {data.get('detail')}"
++                    return IsAliveResponse(is_alive=False, message=msg)
++        except aiohttp.ClientError:
++            msg = f"Failed to connect to {self._config.host}\n"
++            msg += traceback.format_exc()
++            return IsAliveResponse(is_alive=False, message=msg)
++        except Exception:
++            msg = f"Failed to connect to {self._config.host}\n"
++            msg += traceback.format_exc()
++            return IsAliveResponse(is_alive=False, message=msg)
++
++    async def _request(
++        self: Any, endpoint: str, payload: BaseModel | None, output_class: Any, num_retries: int = 0
++    ):
++        request_url = f"{self._api_url}/{endpoint}"
++        request_id = str(uuid.uuid4())
++        headers = self._headers.copy()
++        headers["X-Request-ID"] = request_id
++
++        retry_count = 0
++        last_exception: Exception | None = None
++        retry_delay = 0.1
++        backoff_max = 5
++
++        while retry_count <= num_retries:
++            try:
++                async with _new_client_session() as session:
++                    async with session.post(
++                        request_url,
++                        json=payload.model_dump() if payload else None,
++                        headers=headers,
++                        timeout=_request_timeout(endpoint),
++                    ) as resp:
++                        await _handle_response_errors(self, resp)
++                        return output_class(**await resp.json())
++            except Exception as e:
++                last_exception = e
++                retry_count += 1
++                if retry_count <= num_retries:
++                    await asyncio.sleep(retry_delay)
++                    retry_delay *= 2
++                    retry_delay += random.uniform(0, 0.5)
++                    retry_delay = min(retry_delay, backoff_max)
++                    continue
++                self.logger.error("Error making request %s after %d retries: %s", request_id, num_retries, e)
++        raise last_exception  # type: ignore[misc]
++
++    async def upload(self: Any, request: Any) -> UploadResponse:
++        source = Path(request.source_path).resolve()
++        self.logger.debug("Uploading file from %s to %s", request.source_path, request.target_path)
++
++        try:
++            async with _new_client_session() as session:
++                if source.is_dir():
++                    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_dir:
++                        zip_path = Path(temp_dir) / "zipped_transfer.zip"
++                        shutil.make_archive(str(zip_path.with_suffix("")), "zip", source)
++                        self.logger.debug("Created zip file at %s", zip_path)
++
++                        with open(zip_path, "rb") as f:
++                            data = aiohttp.FormData()
++                            data.add_field("file", f, filename=zip_path.name, content_type="application/zip")
++                            data.add_field("target_path", request.target_path)
++                            data.add_field("unzip", "true")
++                            async with session.post(f"{self._api_url}/upload", data=data, headers=self._headers) as response:
++                                await _handle_response_errors(self, response)
++                                return UploadResponse(**(await response.json()))
++                elif source.is_file():
++                    with open(source, "rb") as f:
++                        data = aiohttp.FormData()
++                        data.add_field("file", f, filename=source.name)
++                        data.add_field("target_path", request.target_path)
++                        data.add_field("unzip", "false")
++                        async with session.post(f"{self._api_url}/upload", data=data, headers=self._headers) as response:
++                            await _handle_response_errors(self, response)
++                            return UploadResponse(**(await response.json()))
++                else:
++                    msg = f"Source path {source} is not a file or directory"
++                    raise SwerexException(msg)
++        except aiohttp.ClientError:
++            raise
++
++    async def run_in_session(self: Any, action: Action) -> Observation:
++        return await self._request("run_in_session", action, Observation, num_retries=1)
++
++    async def read_file(self: Any, request: Any) -> ReadFileResponse:
++        return await self._request("read_file", request, ReadFileResponse, num_retries=1)
++
++    async def close(self: Any) -> CloseResponse:
++        return await self._request("close", None, CloseResponse, num_retries=2)
++
++    RemoteRuntime.__init__ = __init__
++    RemoteRuntime._request = _request
++    RemoteRuntime.is_alive = is_alive
++    RemoteRuntime.run_in_session = run_in_session
++    RemoteRuntime.read_file = read_file
++    RemoteRuntime.upload = upload
++    RemoteRuntime.close = close
++    RemoteRuntime._sweagent_proxy_patched = True
++    _logger.debug("Applied SWE-ReX remote runtime proxy patches.")
+diff --git a/tests/test_swerex_compat.py b/tests/test_swerex_compat.py
+new file mode 100644
+index 00000000..16128c53
+--- /dev/null
++++ b/tests/test_swerex_compat.py
+@@ -0,0 +1,117 @@
++from __future__ import annotations
++
++import asyncio
++from types import SimpleNamespace
++from unittest import mock
++
++import modal
++from swerex.deployment.modal import ModalDeployment
++
++from sweagent.utils.swerex_compat import (
++    _compute_modal_sandbox_create_timeout,
++    patch_swerex_modal_compatibility,
++)
++
++
++class _FakeHooks:
++    def __init__(self) -> None:
++        self.steps: list[str] = []
++
++    def on_custom_step(self, step: str) -> None:
++        self.steps.append(step)
++
++
++class _FakeSandbox:
++    def __init__(self, *, tunnel_delay: float = 0.0) -> None:
++        self.object_id = "sb-test"
++        self.terminated = False
++        self._tunnel_delay = tunnel_delay
++        self.tunnels = SimpleNamespace(aio=self._tunnels)
++        self.terminate = SimpleNamespace(aio=self._terminate)
++
++    async def _tunnels(self):
++        await asyncio.sleep(self._tunnel_delay)
++        return {8880: SimpleNamespace(url="https://example.modal.host")}
++
++    async def _terminate(self) -> None:
++        self.terminated = True
++
++
++def _make_fake_deployment(startup_timeout: float = 0.1) -> SimpleNamespace:
++    logger = mock.Mock()
++
++    async def _wait_until_alive(*, timeout: float) -> None:
++        return None
++
++    async def _log_url() -> str:
++        return "https://modal.example/logs"
++
++    return SimpleNamespace(
++        _runtime=None,
++        _sandbox=None,
++        _startup_timeout=startup_timeout,
++        _runtime_timeout=600.0,
++        _deployment_timeout=600.0,
++        _port=8880,
++        _image=object(),
++        _app=object(),
++        _modal_kwargs={},
++        _hooks=_FakeHooks(),
++        logger=logger,
++        _get_token=lambda: "token",
++        _start_swerex_cmd=lambda token: "true",
++        get_modal_log_url=_log_url,
++        _wait_until_alive=_wait_until_alive,
++    )
++
++
++def test_modal_start_times_out_during_sandbox_create(monkeypatch):
++    patch_swerex_modal_compatibility()
++
++    async def _hang_create(*args, **kwargs):
++        await asyncio.sleep(3600)
++
++    monkeypatch.setattr(modal.Sandbox.create, "aio", _hang_create)
++
++    deployment = _make_fake_deployment(0.05)
++
++    try:
++        asyncio.run(ModalDeployment.start(deployment))
++    except RuntimeError as e:
++        assert "Modal sandbox creation timeout/failure" in str(e)
++    else:
++        raise AssertionError("Expected RuntimeError")
++
++    assert deployment._sandbox is None
++    assert deployment._runtime is None
++    assert deployment._app is None
++
++
++def test_modal_start_times_out_during_tunnel_setup(monkeypatch):
++    patch_swerex_modal_compatibility()
++    sandbox = _FakeSandbox(tunnel_delay=3600)
++
++    async def _create(*args, **kwargs):
++        return sandbox
++
++    monkeypatch.setattr(modal.Sandbox.create, "aio", _create)
++
++    deployment = _make_fake_deployment(0.05)
++
++    try:
++        asyncio.run(ModalDeployment.start(deployment))
++    except RuntimeError as e:
++        assert "Modal sandbox creation timeout/failure" in str(e)
++    else:
++        raise AssertionError("Expected RuntimeError")
++
++    assert sandbox.terminated is True
++    assert deployment._sandbox is None
++    assert deployment._runtime is None
++    assert deployment._app is None
++
++
++def test_modal_sandbox_create_timeout_scales_with_startup_budget():
++    assert _compute_modal_sandbox_create_timeout(600.0) == 540.0
++    assert _compute_modal_sandbox_create_timeout(300.0) == 240.0
++    assert _compute_modal_sandbox_create_timeout(180.0) == 180.0

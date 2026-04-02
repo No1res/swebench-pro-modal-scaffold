@@ -1,0 +1,35 @@
+name: qwen3_coder_plus_modal_full
+output_dir: trajectories/swebench_pro_qwen3_coder_plus_modal_full/{run_id}
+num_samples: 1
+start_sample: 0
+instances_path: data/swebench_pro_instances.yaml
+instances_slice: ":"
+num_workers: 1
+prefix: qwen3_coder_plus_modal
+auto_merge_predictions: true
+auto_convert_predictions: true
+evaluation_results_glob: evaluation/eval_results.json
+sweagent_command: |
+  {swe_agent_root}/.venv/bin/python -m sweagent run-batch \
+    --config config/bash_only.yaml \
+    --config {scaffold_root}/configs/qwen3_coder_plus_dashscope.yaml \
+    --instances.type file \
+    --instances.path {instances_path} \
+    --instances.slice {instances_slice} \
+    --instances.deployment.type=modal \
+    --instances.deployment.image=python:3.11 \
+    --instances.deployment.install_pipx=False \
+    --instances.deployment.startup_timeout=600 \
+    --num_workers {num_workers} \
+    --output_dir {sample_output_dir}
+swebench_command: |
+  cd "${SWEBENCH_PRO_EVAL_ROOT:?set SWEBENCH_PRO_EVAL_ROOT}" && \
+  {swe_agent_root}/.venv/bin/python swe_bench_pro_eval.py \
+    --raw_sample_path="${SWEBENCH_PRO_RAW_SAMPLE_PATH:?set SWEBENCH_PRO_RAW_SAMPLE_PATH}" \
+    --patch_path={patches_path} \
+    --output_dir={evaluation_output_dir} \
+    --scripts_dir="${SWEBENCH_PRO_SCRIPTS_DIR:?set SWEBENCH_PRO_SCRIPTS_DIR}" \
+    --num_workers="${SWEBENCH_PRO_EVAL_WORKERS:-8}" \
+    --dockerhub_username="${SWEBENCH_PRO_DOCKERHUB_USERNAME:?set SWEBENCH_PRO_DOCKERHUB_USERNAME}" \
+    --redo \
+    --use_local_docker
